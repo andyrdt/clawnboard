@@ -2,6 +2,23 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { FlyProvisioner } from "./fly-provisioner.js";
 import type { ProvisionerConfig, FlyMachine } from "./types.js";
 
+// Avoid real `fly ssh` during createMoltbot / startMoltbot (installSudo + repair pairing)
+vi.mock("node:child_process", () => ({
+  exec: vi.fn(
+    (
+      _cmd: string,
+      optsOrCb?: unknown,
+      cb?: (err: Error | null, stdout?: string, stderr?: string) => void
+    ) => {
+      const callback =
+        typeof optsOrCb === "function"
+          ? (optsOrCb as (err: Error | null, stdout?: string, stderr?: string) => void)
+          : cb;
+      if (callback) queueMicrotask(() => callback(null, "", ""));
+    }
+  ),
+}));
+
 // Mock crypto.randomUUID
 vi.mock("node:crypto", () => ({
   default: {
@@ -34,7 +51,7 @@ describe("FlyProvisioner", () => {
     config: {
       image: "ghcr.io/openclaw/openclaw:latest",
       env: {},
-      guest: { cpu_kind: "shared", cpus: 2, memory_mb: 2048 },
+      guest: { cpu_kind: "shared", cpus: 1, memory_mb: 2048 },
     },
     ...overrides,
   });
@@ -88,6 +105,8 @@ describe("FlyProvisioner", () => {
       mockFetch.mockResolvedValueOnce(mockRestResponse(mockMachine));
       // Mock set metadata
       mockFetch.mockResolvedValueOnce(mockRestResponse({}, 204));
+      // waitForState: GET /machines until started
+      mockFetch.mockResolvedValueOnce(mockRestResponse([createMockMachine({ state: "started" })]));
 
       const moltbot = await provisioner.createMoltbot({
         name: "test-moltbot",
@@ -126,6 +145,7 @@ describe("FlyProvisioner", () => {
       mockFetch.mockResolvedValueOnce(mockRestResponse({ id: "vol-123" }));
       mockFetch.mockResolvedValueOnce(mockRestResponse(mockMachine));
       mockFetch.mockResolvedValueOnce(mockRestResponse({}, 204));
+      mockFetch.mockResolvedValueOnce(mockRestResponse([createMockMachine({ state: "started" })]));
 
       await provisioner.createMoltbot({
         name: "test-moltbot",
@@ -140,6 +160,85 @@ describe("FlyProvisioner", () => {
       const body = JSON.parse(machineCall[1].body);
       expect(body.config.env.ANTHROPIC_API_KEY).toBe("sk-ant-test");
       expect(body.config.env.OPENCLAW_GATEWAY_TOKEN).toBe("test-uuid-token-12345");
+    });
+
+    it("should use onboard bootstrap when ANTHROPIC_SETUP_TOKEN is set", async () => {
+      const mockMachine = createMockMachine({ state: "created" });
+
+      mockFetch.mockResolvedValueOnce(
+        mockGraphQLResponse({
+          viewer: { organizations: { nodes: [{ id: "org-123", slug: "personal" }] } },
+        })
+      );
+      mockFetch.mockResolvedValueOnce(
+        mockGraphQLResponse({ createApp: { app: { id: "app-123" } } })
+      );
+      mockFetch.mockResolvedValueOnce(
+        mockGraphQLResponse({ allocateIpAddress: { ipAddress: { id: "ip-123" } } })
+      );
+      mockFetch.mockResolvedValueOnce(mockRestResponse({ id: "vol-123" }));
+      mockFetch.mockResolvedValueOnce(mockRestResponse(mockMachine));
+      mockFetch.mockResolvedValueOnce(mockRestResponse({}, 204));
+      mockFetch.mockResolvedValueOnce(mockRestResponse([createMockMachine({ state: "started" })]));
+
+      const longToken = `${"sk-ant-oat01-"}${"a".repeat(80)}`;
+
+      await provisioner.createMoltbot({
+        name: "test-moltbot",
+        env: { ANTHROPIC_SETUP_TOKEN: longToken },
+      });
+
+      const machineCall = mockFetch.mock.calls.find(
+        (call) => call[0].includes("/machines") && call[1].method === "POST" && !call[0].includes("/metadata")
+      );
+      expect(machineCall).toBeDefined();
+      const body = JSON.parse(machineCall![1].body);
+      expect(body.config.env.ANTHROPIC_SETUP_TOKEN).toBe(longToken);
+      const cmd = String(body.config.processes[0].cmd[2]);
+      expect(cmd).toContain("timeout ");
+      expect(cmd).toContain("onboard --non-interactive");
+      expect(cmd).toContain(".clawnboard-setup-token-done");
+      expect(cmd).toContain("starting gateway anyway");
+    });
+
+    it("should seed discord channel config when DISCORD_BOT_TOKEN is set", async () => {
+      const mockMachine = createMockMachine({ state: "created" });
+
+      mockFetch.mockResolvedValueOnce(
+        mockGraphQLResponse({
+          viewer: { organizations: { nodes: [{ id: "org-123", slug: "personal" }] } },
+        })
+      );
+      mockFetch.mockResolvedValueOnce(
+        mockGraphQLResponse({ createApp: { app: { id: "app-123" } } })
+      );
+      mockFetch.mockResolvedValueOnce(
+        mockGraphQLResponse({ allocateIpAddress: { ipAddress: { id: "ip-123" } } })
+      );
+      mockFetch.mockResolvedValueOnce(mockRestResponse({ id: "vol-123" }));
+      mockFetch.mockResolvedValueOnce(mockRestResponse(mockMachine));
+      mockFetch.mockResolvedValueOnce(mockRestResponse({}, 204));
+      mockFetch.mockResolvedValueOnce(mockRestResponse([createMockMachine({ state: "started" })]));
+
+      await provisioner.createMoltbot({
+        name: "discord-bot",
+        env: {
+          DISCORD_BOT_TOKEN: "discord-token",
+          DISCORD_GUILD_ID: "1234567890",
+          DISCORD_DM_POLICY: "pairing",
+          DISCORD_REQUIRE_MENTION: "false",
+        },
+      });
+
+      const machineCall = mockFetch.mock.calls.find(
+        (call) => call[0].includes("/machines") && call[1].method === "POST" && !call[0].includes("/metadata")
+      );
+      expect(machineCall).toBeDefined();
+      const body = JSON.parse(machineCall![1].body);
+      const cmd = String(body.config.processes[0].cmd[2]);
+      expect(cmd).toContain("\"channels\":{\"discord\":");
+      expect(cmd).toContain("\"token\":\"discord-token\"");
+      expect(cmd).toContain("\"guilds\":{\"1234567890\":{\"requireMention\":false}}");
     });
   });
 

@@ -16,6 +16,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { FlyProvisioner } from "@clawnboard/vm-provisioner";
+import { DEFAULT_MODEL } from "@clawnboard/shared";
 import type { Moltbot, MoltbotSize, VolumeSnapshot } from "@clawnboard/shared";
 
 export const moltbotsRouter = new Hono();
@@ -39,13 +40,18 @@ const createMoltbotSchema = z.object({
     .max(50)
     .regex(/^[a-z0-9-]+$/, "Name must contain only lowercase letters, numbers, and hyphens"),
   size: z.enum(["1gb", "2gb", "4gb"]).default("2gb"),
-  model: z.string().optional().default("anthropic/claude-sonnet-4-5"),
+  model: z.string().optional().default(DEFAULT_MODEL),
 });
 
-// Get AI provider keys from environment
+// Get AI provider keys from environment (passed through to Fly machine env).
+// ANTHROPIC_SETUP_TOKEN: Claude subscription via `claude setup-token` (OpenClaw onboard --auth-choice token).
+// When set, we do not pass ANTHROPIC_API_KEY so OpenClaw uses subscription auth only for Anthropic.
 function getAIProviderEnv(): Record<string, string> {
   const env: Record<string, string> = {};
-  if (process.env.ANTHROPIC_API_KEY) {
+  const setupToken = process.env.ANTHROPIC_SETUP_TOKEN?.trim();
+  if (setupToken) {
+    env.ANTHROPIC_SETUP_TOKEN = setupToken;
+  } else if (process.env.ANTHROPIC_API_KEY) {
     env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
   }
   if (process.env.OPENAI_API_KEY) {
@@ -56,6 +62,29 @@ function getAIProviderEnv(): Record<string, string> {
   }
   return env;
 }
+
+// Optional Discord bootstrap values for new moltbots.
+// If DISCORD_BOT_TOKEN is set, provisioner seeds channels.discord on first boot.
+function getDiscordBootstrapEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+
+  const token = process.env.DISCORD_BOT_TOKEN?.trim();
+  if (!token) return env;
+
+  env.DISCORD_BOT_TOKEN = token;
+  if (process.env.DISCORD_GUILD_ID?.trim()) {
+    env.DISCORD_GUILD_ID = process.env.DISCORD_GUILD_ID.trim();
+  }
+  if (process.env.DISCORD_DM_POLICY?.trim()) {
+    env.DISCORD_DM_POLICY = process.env.DISCORD_DM_POLICY.trim();
+  }
+  if (process.env.DISCORD_REQUIRE_MENTION?.trim()) {
+    env.DISCORD_REQUIRE_MENTION = process.env.DISCORD_REQUIRE_MENTION.trim();
+  }
+
+  return env;
+}
+
 
 /**
  * List all moltbots
@@ -155,13 +184,15 @@ moltbotsRouter.post("/", async (c) => {
 
   try {
     const aiEnv = getAIProviderEnv();
+    const discordEnv = getDiscordBootstrapEnv();
     if (Object.keys(aiEnv).length === 0) {
       return c.json(
         {
           success: false,
           error: {
             code: "MISSING_API_KEY",
-            message: "At least one AI provider API key (ANTHROPIC_API_KEY or OPENAI_API_KEY) must be set in .env",
+            message:
+              "Configure at least one of: ANTHROPIC_API_KEY, ANTHROPIC_SETUP_TOKEN (Claude subscription), OPENAI_API_KEY, or OPENROUTER_API_KEY in apps/api/.env",
           },
         },
         400
@@ -173,7 +204,7 @@ moltbotsRouter.post("/", async (c) => {
       name: data.name,
       size: data.size,
       model: data.model,
-      env: aiEnv,
+      env: { ...aiEnv, ...discordEnv },
     });
 
     const moltbot: Moltbot = {
@@ -623,7 +654,7 @@ const deployFromSnapshotSchema = z.object({
     .max(50)
     .regex(/^[a-z0-9-]+$/, "Name must contain only lowercase letters, numbers, and hyphens"),
   size: z.enum(["1gb", "2gb", "4gb"]).default("2gb"),
-  model: z.string().optional().default("anthropic/claude-sonnet-4-5"),
+  model: z.string().optional().default(DEFAULT_MODEL),
   sourceApp: z.string(),  // The app name where the snapshot exists
 });
 
@@ -638,13 +669,15 @@ snapshotsRouter.post("/:id/deploy", async (c) => {
 
   try {
     const aiEnv = getAIProviderEnv();
+    const discordEnv = getDiscordBootstrapEnv();
     if (Object.keys(aiEnv).length === 0) {
       return c.json(
         {
           success: false,
           error: {
             code: "MISSING_API_KEY",
-            message: "At least one AI provider API key must be set",
+            message:
+              "Configure at least one of: ANTHROPIC_API_KEY, ANTHROPIC_SETUP_TOKEN, OPENAI_API_KEY, or OPENROUTER_API_KEY",
           },
         },
         400
@@ -658,7 +691,7 @@ snapshotsRouter.post("/:id/deploy", async (c) => {
       newName: data.name,
       size: data.size,
       model: data.model,
-      env: aiEnv,
+      env: { ...aiEnv, ...discordEnv },
     });
 
     const moltbot: Moltbot = {

@@ -50,9 +50,24 @@ healthRouter.get("/providers", (c) => {
     return true;
   };
 
+  // Claude Code CLI setup-token (Claude subscription)
+  const isAnthropicSetupToken = (key: string | undefined) => {
+    if (!key?.trim()) return false;
+    const t = key.trim();
+    if (t.includes("paste") || t.includes("your-")) return false;
+    // Accept any token with the Anthropic prefix; don't over-constrain format
+    // in case Anthropic changes prefix versions or token length
+    return t.startsWith("sk-ant-") && t.length >= 40;
+  };
+
+  const anthropicApiKey = isRealKey(process.env.ANTHROPIC_API_KEY);
+  const anthropicSetupToken = isAnthropicSetupToken(process.env.ANTHROPIC_SETUP_TOKEN);
+
   return c.json({
     providers: {
-      anthropic: isRealKey(process.env.ANTHROPIC_API_KEY),
+      anthropic: anthropicApiKey || anthropicSetupToken,
+      anthropicApiKey,
+      anthropicSetupToken,
       openai: isRealKey(process.env.OPENAI_API_KEY),
       openrouter: isRealKey(process.env.OPENROUTER_API_KEY),
     },
